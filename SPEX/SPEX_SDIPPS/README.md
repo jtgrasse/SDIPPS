@@ -120,10 +120,11 @@ The defaults are `LOG=Test/Data/co9_bases.txt`, `N=50` and `Y=5`. `<name>` is th
 
 The programs behind these targets:
 ```
-Test/sdipps_lp_test     pivot_log [-n N] [-o out.csv] [-s] [-c] [-g | -l] [-e] [-r] [-v] [-f]
-Test/sdipps_lp_refactor pivot_log [-n N] [-y Y] [-o out.csv] [-v]
+Test/sdipps_lp_test     pivot_log [-n N] [-o out.csv] [-s] [-c] [-g | -l] [-e] [-r] [-v] [-f] [-k]
+Test/sdipps_lp_refactor pivot_log [-n N] [-y Y] [-o out.csv] [-v] [-f] [-k]
 ```
 
+- **`-k`** scales A by columns only (the old conversion; see below).
 - **`-s`** runs SPEX's own update (`SPEX_update_lu_colrep`) in place of SDIPPS, with everything else unchanged.
 - **`-c`, `-g`, `-l`, `-e`, `-r`** are the SDIPPS options: prefer column pushes, eager scaling, lazy scaling, early exit, eager RwSOP.
 - **`-v`** checks every solve exactly; by default only the last one is checked.
@@ -134,7 +135,9 @@ Test/sdipps_lp_refactor pivot_log [-n N] [-y Y] [-o out.csv] [-v]
 - one `U leaving entering` line per basis change;
 - the final exact solution (x, y, d, z), of which only y is used.
 
-A is made integral column by column: each column is multiplied by the LCM of its denominators. Every basis matrix is therefore `B D` with D diagonal, and every entering column arrives in a consistent integer scale. An entering column takes the leaving column's slot (its column of the basis matrix).
+A is made integral by diagonal scaling, `A' = R A S`. By default each row is multiplied by the LCM of its denominators, then each column is divided by the gcd of its entries, then each row by the gcd of its entries. With `-k`, only the columns are scaled, each by the LCM of its denominators. Because A's rows never change during the run, R and S stay fixed. Every basis matrix is therefore `B' = R B S_B`, and every entering column arrives in a consistent integer scale. The solves use `b' = R b` and `c' = S c`, and the check against QSopt_ex's y uses `y' = R^-1 y`.
+
+Every k×k minor on rows I and columns J of `B'` is the minor of B times `prod r_I * prod s_J`. The REF pivots and entries are such minors, so the scaling adds `log2 |prod r * prod s_B|` bits to the determinant (the last pivot). The test prints this number for the starting basis. For the final bases in `Test/Data`, row scaling adds this many bits (column-only in parentheses): cycle 10,162 (10,184), dano3 279 (1,888), co9 32,887 (74,090), nemswrld 40,217 (71,997). A single LCM for the whole basis matrix, instead of per column, would add 25,506 to 215,042. An entering column takes the leaving column's slot (its column of the basis matrix).
 
 **`sdipps_lp_test`** proceeds as follows:
 1. Replay the first T−N updates as bookkeeping only.
@@ -156,7 +159,7 @@ A is made integral column by column: each column is multiplied by the LCM of its
 | `nnz_L`, `nnz_U` | nonzero entries of L and U, pivots included. SPEX LU also stores entries that cancelled to zero; those are not counted. |
 | `bits_LU` | total bits of every integer the factorization stores: entries of L and U, pending scales, pivots. Taken right after the update (or factorization). |
 | `bits_LU_solved` | (update test only) the same, after that row's solves. The solves apply pending scales in place: `SPEX_update_solve` those of the L columns it uses, `SPEX_update_tsolve` those of the U rows. With lazy scaling, the difference from `bits_LU` is the size that was still pending. |
-| `bits_A` | total bits of the entries of the basis matrix `B D` |
+| `bits_A` | total bits of the entries of the basis matrix `B'` |
 | `pushes_to_end` | (update test only) position of the exiting column before the update, as the number of pushes to the last position, `n−1−xi` |
 | `max_bits_L`, `max_bits_U` | largest off-diagonal entry of L / U as stored, in bits |
 | `max_bits_rho` | largest pivot, in bits |

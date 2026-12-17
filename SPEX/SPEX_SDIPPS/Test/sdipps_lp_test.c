@@ -9,7 +9,7 @@
  * Usage:
  *
  *      sdipps_lp_test pivot_log [-n N] [-o metrics.csv] [-s] [-c] [-g | -l]
- *                     [-e] [-r] [-v] [-f]
+ *                     [-e] [-r] [-v] [-f] [-k]
  *
  *          -n N    replay the last N updates (default 50)
  *          -o F    write the metrics to F (default sdipps_lp_metrics.csv)
@@ -25,9 +25,11 @@
  *          -f      forward solve only: no transposed solve, except one (not
  *                  timed, after the metrics) after the last update, to
  *                  check it
+ *          -k      scale A by columns only (the LCM of each column's
+ *                  denominators) instead of by rows and columns
  *
  * See sdipps_pivot_log.h for the log format and the integral basis matrices
- * B D.  Steps:
+ * B'.  Steps:
  *
  *  1. With T updates in the log, the first T-n are replayed as bookkeeping.
  *  2. That basis matrix is factorized with SPEX LU.
@@ -147,10 +149,11 @@ int main (int argc, char *argv [])
     int64_t nrun = 10 ;
     const char *out_name = "sdipps_lp_metrics.csv" ;
     bool verify_all = false, use_spex = false, forward_only = false ;
+    bool scale_rows = true ;
     if (argc < 2)
     {
         printf ("usage: %s pivot_log [-n N] [-o metrics.csv] [-s] [-c]"
-            " [-g | -l] [-e] [-r] [-v] [-f]\n", argv [0]) ;
+            " [-g | -l] [-e] [-r] [-v] [-f] [-k]\n", argv [0]) ;
         return (1) ;
     }
     for (int a = 2 ; a < argc ; a++)
@@ -195,6 +198,10 @@ int main (int argc, char *argv [])
         {
             forward_only = true ;
         }
+        else if (strcmp (argv [a], "-k") == 0)
+        {
+            scale_rows = false ;
+        }
         else
         {
             printf ("unknown option %s\n", argv [a]) ;
@@ -207,7 +214,7 @@ int main (int argc, char *argv [])
     //--------------------------------------------------------------------------
 
     double t0 = SUITESPARSE_TIME ;
-    if (!lp_read (argv [1], &L))
+    if (!lp_read (argv [1], &L, scale_rows))
     {
         lp_free (&L) ;
         return (1) ;
@@ -267,6 +274,9 @@ int main (int argc, char *argv [])
     printf ("starting basis (after update %" PRId64 "): SPEX LU in %.3f s, "
         "nnz(L) %" PRId64 ", nnz(U) %" PRId64 ", %" PRId64 " bits\n",
         first, t_factor, M.nnz_L, M.nnz_U, M.bits) ;
+    printf ("A scaled by %s: adds %.0f bits to det of the starting basis\n",
+        scale_rows ? "rows and columns" : "columns only",
+        lp_scale_bits (&L, basis)) ;
     printf ("running updates %" PRId64 "..%" PRId64 "\n", first+1, T) ;
 
     out = fopen (out_name, "w") ;

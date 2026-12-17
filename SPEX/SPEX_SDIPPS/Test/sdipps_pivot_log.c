@@ -6,6 +6,7 @@
 // SPEX_initialize); SPEX's GMP wrappers are used afterwards.
 
 #include <ctype.h>
+#include <math.h>
 #include "sdipps_pivot_log.h"
 
 //------------------------------------------------------------------------------
@@ -25,14 +26,12 @@ void lp_free (pivot_log *L)
     {
         for (int64_t p = 0 ; p < L->nz ; p++) mpz_clear (L->Ax [p]) ;
     }
-    if (L->colscale != NULL)
-    {
-        for (int64_t j = 0 ; j < L->N ; j++) mpz_clear (L->colscale [j]) ;
-    }
+    free_mpq_array (L->rowscale, L->m) ;
+    free_mpq_array (L->colscale, L->N) ;
     free_mpq_array (L->b, L->m) ;
     free_mpq_array (L->c, L->N) ;
     free_mpq_array (L->y, L->m) ;
-    free (L->Ap) ; free (L->Ai) ; free (L->Ax) ; free (L->colscale) ;
+    free (L->Ap) ; free (L->Ai) ; free (L->Ax) ;
     free (L->colbits) ; free (L->basis0) ; free (L->leaving) ;
     free (L->entering) ;
     memset (L, 0, sizeof (pivot_log)) ;
@@ -107,8 +106,70 @@ static bool read_mpq (FILE *f, token_buf *t, mpq_t x)
 // the sections
 //------------------------------------------------------------------------------
 
-// A: read the triplets, sort them by column, make each column integral
-static bool read_A (FILE *f, token_buf *t, pivot_log *L)
+// One step of the scaling of A, whose entries tx are sorted by column (rows
+// in Ai): for every row (by_row) or column k, f = the lcm of the
+// denominators of its entries (use_lcm), or 1 / the gcd of their numerators
+// (the entries must be integral).  Its entries and scale [k] are multiplied
+// by f.  An empty row or column is left alone.
+static bool scale_step (mpq_t *tx, const pivot_log *L, bool by_row,
+    bool use_lcm, mpq_t *scale)
+{
+    int64_t n = by_row ? L->m : L->N ;
+    mpz_t *f = malloc (n * sizeof (mpz_t)) ;
+    if (f == NULL) return (false) ;
+    mpz_t q ;
+    mpz_init (q) ;
+    for (int64_t k = 0 ; k < n ; k++) mpz_init_set_ui (f [k], use_lcm) ;
+
+    // f [k] = the lcm of the denominators, or the gcd of the numerators
+    for (int64_t j = 0 ; j < L->N ; j++)
+    {
+        for (int64_t p = L->Ap [j] ; p < L->Ap [j+1] ; p++)
+        {
+            int64_t k = by_row ? L->Ai [p] : j ;
+            if (use_lcm) mpz_lcm (f [k], f [k], mpq_denref (tx [p])) ;
+            else         mpz_gcd (f [k], f [k], mpq_numref (tx [p])) ;
+        }
+    }
+
+    // the entries: num/den * f = num * (f/den), or num / gcd
+    for (int64_t j = 0 ; j < L->N ; j++)
+    {
+        for (int64_t p = L->Ap [j] ; p < L->Ap [j+1] ; p++)
+        {
+            int64_t k = by_row ? L->Ai [p] : j ;
+            if (use_lcm)
+            {
+                mpz_divexact (q, f [k], mpq_denref (tx [p])) ;
+                mpz_mul (mpq_numref (tx [p]), mpq_numref (tx [p]), q) ;
+                mpz_set_ui (mpq_denref (tx [p]), 1) ;
+            }
+            else if (mpz_sgn (f [k]) != 0)
+            {
+                mpz_divexact (mpq_numref (tx [p]), mpq_numref (tx [p]), f [k]);
+            }
+        }
+    }
+
+    // the scales
+    for (int64_t k = 0 ; k < n ; k++)
+    {
+        if (mpz_sgn (f [k]) == 0) continue ;
+        if (use_lcm) mpz_mul (mpq_numref (scale [k]), mpq_numref (scale [k]),
+                         f [k]) ;
+        else         mpz_mul (mpq_denref (scale [k]), mpq_denref (scale [k]),
+                         f [k]) ;
+        mpq_canonicalize (scale [k]) ;
+    }
+
+    for (int64_t k = 0 ; k < n ; k++) mpz_clear (f [k]) ;
+    mpz_clear (q) ;
+    free (f) ;
+    return (true) ;
+}
+
+// A: read the triplets, sort them by column, make A integral (A' = R A S)
+static bool read_A (FILE *f, token_buf *t, pivot_log *L, bool scale_rows)
 {
     int64_t m, N, nz ;
     if (!read_int (f, t, &m) || !read_int (f, t, &N) || !read_int (f, t, &nz)
@@ -124,20 +185,25 @@ static bool read_A (FILE *f, token_buf *t, pivot_log *L)
     L->Ap = calloc (N+1, sizeof (int64_t)) ;
     L->Ai = malloc (nz * sizeof (int64_t)) ;
     L->Ax = malloc (nz * sizeof (mpz_t)) ;
-    L->colscale = malloc (N * sizeof (mpz_t)) ;
+    L->rowscale = malloc (m * sizeof (mpq_t)) ;
+    L->colscale = malloc (N * sizeof (mpq_t)) ;
     L->colbits = calloc (N, sizeof (int64_t)) ;
     bool ok = (ti && tj && tx && cx && next && L->Ap && L->Ai && L->Ax &&
-        L->colscale && L->colbits) ;
+        L->rowscale && L->colscale && L->colbits) ;
     if (!ok)
     {
         free (ti) ; free (tj) ; free (tx) ; free (cx) ; free (next) ;
         free (L->Ax) ; L->Ax = NULL ;
+        free (L->rowscale) ; L->rowscale = NULL ;
         free (L->colscale) ; L->colscale = NULL ;
         return (false) ;
     }
     for (int64_t p = 0 ; p < nz ; p++) mpq_init (tx [p]) ;
     for (int64_t p = 0 ; p < nz ; p++) mpz_init (L->Ax [p]) ;
-    for (int64_t j = 0 ; j < N ; j++) mpz_init (L->colscale [j]) ;
+    for (int64_t i = 0 ; i < m ; i++) mpq_init (L->rowscale [i]) ;
+    for (int64_t j = 0 ; j < N ; j++) mpq_init (L->colscale [j]) ;
+    for (int64_t i = 0 ; i < m ; i++) mpq_set_ui (L->rowscale [i], 1, 1) ;
+    for (int64_t j = 0 ; j < N ; j++) mpq_set_ui (L->colscale [j], 1, 1) ;
     L->nz = nz ;
 
     // the triplets
@@ -162,24 +228,28 @@ static bool read_A (FILE *f, token_buf *t, pivot_log *L)
         }
         memcpy (tx, cx, nz * sizeof (mpq_t)) ;
 
-        // column j times s_j = lcm of its denominators
-        for (int64_t j = 0 ; j < N ; j++)
+        // A' = R A S (see sdipps_pivot_log.h)
+        if (scale_rows)
         {
-            mpz_set_ui (L->colscale [j], 1) ;
-            for (int64_t p = L->Ap [j] ; p < L->Ap [j+1] ; p++)
+            ok = scale_step (tx, L, true,  true,  L->rowscale) &&
+                 scale_step (tx, L, false, false, L->colscale) &&
+                 scale_step (tx, L, true,  false, L->rowscale) ;
+        }
+        else
+        {
+            ok = scale_step (tx, L, false, true, L->colscale) ;
+        }
+    }
+
+    // the integral entries
+    for (int64_t j = 0 ; j < N && ok ; j++)
+    {
+        for (int64_t p = L->Ap [j] ; p < L->Ap [j+1] ; p++)
+        {
+            mpz_swap (L->Ax [p], mpq_numref (tx [p])) ;
+            if (mpz_sgn (L->Ax [p]) != 0)
             {
-                mpz_lcm (L->colscale [j], L->colscale [j],
-                    mpq_denref (tx [p])) ;
-            }
-            for (int64_t p = L->Ap [j] ; p < L->Ap [j+1] ; p++)
-            {
-                // A(i,j) s_j = num * (s_j / den)
-                mpz_divexact (L->Ax [p], L->colscale [j], mpq_denref (tx [p]));
-                mpz_mul (L->Ax [p], L->Ax [p], mpq_numref (tx [p])) ;
-                if (mpz_sgn (L->Ax [p]) != 0)
-                {
-                    L->colbits [j] += mpz_sizeinbase (L->Ax [p], 2) ;
-                }
+                L->colbits [j] += mpz_sizeinbase (L->Ax [p], 2) ;
             }
         }
     }
@@ -220,7 +290,7 @@ static bool read_vector (FILE *f, token_buf *t, mpq_t **x_handle,
     return (ok) ;
 }
 
-bool lp_read (const char *filename, pivot_log *L)
+bool lp_read (const char *filename, pivot_log *L, bool scale_rows)
 {
     memset (L, 0, sizeof (pivot_log)) ;
     FILE *f = fopen (filename, "r") ;
@@ -241,7 +311,7 @@ bool lp_read (const char *filename, pivot_log *L)
         bool after_A = (L->Ap != NULL) ;
         if (strcmp (s, "A") == 0)
         {
-            ok = read_A (f, &t, L) ;
+            ok = read_A (f, &t, L, scale_rows) ;
         }
         else if (strcmp (s, "b") == 0)
         {
@@ -299,10 +369,42 @@ bool lp_read (const char *filename, pivot_log *L)
     }
 
     ok = ok && L->Ap && L->b && L->c && L->basis0 ;
+
+    // the scaled LP: b' = R b, c' = S c, y' = R^{-1} y
+    for (int64_t i = 0 ; i < L->m && ok ; i++)
+    {
+        mpq_mul (L->b [i], L->b [i], L->rowscale [i]) ;
+        if (L->y != NULL) mpq_div (L->y [i], L->y [i], L->rowscale [i]) ;
+    }
+    for (int64_t j = 0 ; j < L->N && ok ; j++)
+    {
+        mpq_mul (L->c [j], L->c [j], L->colscale [j]) ;
+    }
+
     if (!ok) printf ("could not read the pivot log %s\n", filename) ;
     free (t.s) ;
     fclose (f) ;
     return (ok) ;
+}
+
+// log2 |q|; mpz_get_d_2exp does not allocate
+static double log2_of (const mpq_t q)
+{
+    signed long en, ed ;
+    double dn = mpz_get_d_2exp (&en, mpq_numref (q)) ;
+    double dd = mpz_get_d_2exp (&ed, mpq_denref (q)) ;
+    return (log2 (fabs (dn)) + en - log2 (dd) - ed) ;
+}
+
+double lp_scale_bits (const pivot_log *L, const int64_t *basis)
+{
+    double bits = 0 ;
+    for (int64_t i = 0 ; i < L->m ; i++) bits += log2_of (L->rowscale [i]) ;
+    for (int64_t k = 0 ; k < L->m ; k++)
+    {
+        bits += log2_of (L->colscale [basis [k]]) ;
+    }
+    return (bits) ;
 }
 
 //------------------------------------------------------------------------------
@@ -447,16 +549,14 @@ SPEX_info lp_rhs_b (SPEX_matrix *b_handle, const pivot_log *L,
 SPEX_info lp_rhs_cB (SPEX_matrix *c_handle, const pivot_log *L,
     const int64_t *basis, const SPEX_options option)
 {
-    // D c_B: slot k holds c [basis [k]] * colscale [basis [k]]
+    // c'_B: slot k holds c' [basis [k]]
     SPEX_matrix v = NULL ;
     int64_t m = L->m ;
     SPEX_TRY (SPEX_matrix_allocate (&v, SPEX_DENSE, SPEX_MPQ, m, 1, m, false,
         true, option)) ;
     for (int64_t k = 0 ; k < m ; k++)
     {
-        int64_t j = basis [k] ;
-        SPEX_TRY (SPEX_mpq_set_z (v->x.mpq [k], L->colscale [j])) ;
-        SPEX_TRY (SPEX_mpq_mul (v->x.mpq [k], v->x.mpq [k], L->c [j])) ;
+        SPEX_TRY (SPEX_mpq_set (v->x.mpq [k], L->c [basis [k]])) ;
     }
     SPEX_TRY (SPEX_matrix_copy (c_handle, SPEX_DENSE, SPEX_MPZ, v, option)) ;
     FREE_WORKSPACE ;
@@ -535,11 +635,11 @@ SPEX_info lp_check (bool *ok, const SPEX_matrix x, const SPEX_matrix y,
     SPEX_matrix B = NULL, BT = NULL, cB = NULL ;
     SPEX_TRY (lp_basis_matrix (&B, L, basis, option)) ;
 
-    // (B D) x = b, exactly
+    // B' x = b', exactly
     bool ok_x = (spex_demo_check_solution (B, x, b, option) == SPEX_OK) ;
     printf ("    solve %s", ok_x ? "exact" : "WRONG") ;
 
-    // (B D)^T y = D c_B, exactly
+    // B'^T y = c'_B, exactly
     bool ok_y = true ;
     if (y != NULL)
     {

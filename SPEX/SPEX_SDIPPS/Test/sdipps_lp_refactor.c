@@ -11,6 +11,7 @@
  * Usage:
  *
  *      sdipps_lp_refactor pivot_log [-n N] [-y Y] [-o metrics.csv] [-v] [-f]
+ *                         [-k]
  *
  *          -n N    the last N updates (default 50)
  *          -y Y    refactorize every Y updates (default 5)
@@ -18,6 +19,8 @@
  *          -v      check every solve exactly (default: only the last one)
  *          -f      forward solve only: no transposed solve, except one (not
  *                  timed) for the last basis, to check it
+ *          -k      scale A by columns only (the LCM of each column's
+ *                  denominators) instead of by rows and columns
  *
  * With T updates in the log, the basis after update T-N is factorized, and
  * then the basis after every Y-th update from there, and after update T.
@@ -76,11 +79,11 @@ int main (int argc, char *argv [])
 
     int64_t nrun = 50, every = 5 ;
     const char *out_name = "sdipps_lp_refactor.csv" ;
-    bool verify_all = false, forward_only = false ;
+    bool verify_all = false, forward_only = false, scale_rows = true ;
     if (argc < 2)
     {
         printf ("usage: %s pivot_log [-n N] [-y Y] [-o metrics.csv] [-v] "
-            "[-f]\n", argv [0]) ;
+            "[-f] [-k]\n", argv [0]) ;
         return (1) ;
     }
     for (int a = 2 ; a < argc ; a++)
@@ -105,6 +108,10 @@ int main (int argc, char *argv [])
         {
             forward_only = true ;
         }
+        else if (strcmp (argv [a], "-k") == 0)
+        {
+            scale_rows = false ;
+        }
         else
         {
             printf ("unknown option %s\n", argv [a]) ;
@@ -122,7 +129,7 @@ int main (int argc, char *argv [])
     //--------------------------------------------------------------------------
 
     double t0 = SUITESPARSE_TIME ;
-    if (!lp_read (argv [1], &L))
+    if (!lp_read (argv [1], &L, scale_rows))
     {
         lp_free (&L) ;
         return (1) ;
@@ -143,6 +150,8 @@ int main (int argc, char *argv [])
     printf ("factorizing the bases after updates %" PRId64 ", %" PRId64
         ", ... (every %" PRId64 "), and %" PRId64 "\n", first, first+every,
         every, T) ;
+    printf ("A scaled by %s\n", scale_rows ? "rows and columns" :
+        "columns only") ;
 
     //--------------------------------------------------------------------------
     // walk through the bases, factorizing every `every` updates
